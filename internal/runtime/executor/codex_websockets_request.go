@@ -104,7 +104,7 @@ func applyCodexWebsocketHeaders(ctx context.Context, headers http.Header, auth *
 	}
 	headers.Set("OpenAI-Beta", betaHeader)
 	sessionFallback := ""
-	if strings.Contains(headers.Get("User-Agent"), "Mac OS") {
+	if !codexIdentityEnvelopeEnabled(cfg, auth) && strings.Contains(headers.Get("User-Agent"), "Mac OS") {
 		sessionFallback = uuid.NewString()
 	}
 	ensureCodexWebsocketSessionHeader(headers, ginHeaders, sessionFallback)

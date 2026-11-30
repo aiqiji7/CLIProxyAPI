@@ -83,8 +83,13 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	upstreamBody, identityState := applyCodexIdentityConfuseBody(e.cfg, auth, originalPayloadSource, body)
 	reporter.SetTranslatedReasoningEffort(clientBody, to.String())
 	wsHeaders = applyCodexWebsocketHeaders(ctx, wsHeaders, auth, apiKey, e.cfg, opts.Headers)
-	applyModelHeaderOverrides(wsHeaders, baseModel)
+	applyCodexIdentityAuthSession(ctx, e.cfg, auth, wsHeaders, opts.Headers)
+	applyModelHeaderOverrides(wsHeaders, baseModel, codexIdentityEnvelopeEnabled(e.cfg, auth))
 	applyCodexIdentityConfuseHeaders(wsHeaders, &identityState)
+	upstreamBody, err = completeCodexIdentityEnvelope(ctx, e.cfg, auth, wsHeaders, upstreamBody, req, opts, &identityState, true)
+	if err != nil {
+		return nil, err
+	}
 
 	var authID, authLabel, authType, authValue string
 	authID = auth.ID
@@ -104,6 +109,12 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		if sess != nil && streamSessionLocked {
 			sess.reqMu.Unlock()
 			streamSessionLocked = false
+		}
+	}
+	if codexIdentityEnvelopeEnabled(e.cfg, auth) {
+		if errIdentity := sess.validateIdentity(authID, wsURL, wsHeaders); errIdentity != nil {
+			unlockStreamSession()
+			return nil, errIdentity
 		}
 	}
 

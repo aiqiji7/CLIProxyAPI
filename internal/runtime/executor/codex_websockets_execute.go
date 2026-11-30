@@ -86,8 +86,13 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	upstreamBody, identityState := applyCodexIdentityConfuseBody(e.cfg, auth, originalPayloadSource, body)
 	reporter.SetTranslatedReasoningEffort(clientBody, to.String())
 	wsHeaders = applyCodexWebsocketHeaders(ctx, wsHeaders, auth, apiKey, e.cfg, opts.Headers)
-	applyModelHeaderOverrides(wsHeaders, baseModel)
+	applyCodexIdentityAuthSession(ctx, e.cfg, auth, wsHeaders, opts.Headers)
+	applyModelHeaderOverrides(wsHeaders, baseModel, codexIdentityEnvelopeEnabled(e.cfg, auth))
 	applyCodexIdentityConfuseHeaders(wsHeaders, &identityState)
+	upstreamBody, err = completeCodexIdentityEnvelope(ctx, e.cfg, auth, wsHeaders, upstreamBody, req, opts, &identityState, true)
+	if err != nil {
+		return resp, err
+	}
 
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
@@ -110,6 +115,11 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 		sess.reqMu.Lock()
 		sessionLocked = true
 		defer unlockSession()
+	}
+	if codexIdentityEnvelopeEnabled(e.cfg, auth) {
+		if errIdentity := sess.validateIdentity(authID, wsURL, wsHeaders); errIdentity != nil {
+			return resp, errIdentity
+		}
 	}
 
 	wsReqBody := buildCodexWebsocketRequestBody(upstreamBody)

@@ -86,8 +86,17 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		return nil, err
 	}
 	applyCodexHeaders(httpReq, auth, apiKey, true, e.cfg, opts.Headers)
-	applyModelHeaderOverrides(httpReq.Header, baseModel)
+	applyCodexIdentityHTTPSession(ctx, e.cfg, auth, httpReq.Header, opts.Headers)
+	applyCodexIdentityAuthSession(ctx, e.cfg, auth, httpReq.Header, opts.Headers)
+	applyModelHeaderOverrides(httpReq.Header, baseModel, codexIdentityEnvelopeEnabled(e.cfg, auth))
 	applyCodexIdentityConfuseHeaders(httpReq.Header, &identityState)
+	upstreamBody, err = completeCodexIdentityEnvelope(ctx, e.cfg, auth, httpReq.Header, upstreamBody, req, opts, &identityState, false)
+	if err != nil {
+		return nil, err
+	}
+	if codexIdentityEnvelopeEnabled(e.cfg, auth) {
+		helps.ReplaceCodexIdentityRequestBody(httpReq, upstreamBody)
+	}
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
 		authID = auth.ID

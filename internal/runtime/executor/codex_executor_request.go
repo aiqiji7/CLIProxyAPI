@@ -289,7 +289,7 @@ func applyCodexHeaders(r *http.Request, auth *cliproxyauth.Auth, token string, s
 }
 
 // applyModelHeaderOverrides forces models.json config.override_header onto upstream headers.
-func applyModelHeaderOverrides(headers http.Header, modelName string) {
+func applyModelHeaderOverrides(headers http.Header, modelName string, deferSessionFallback ...bool) {
 	if headers == nil {
 		return
 	}
@@ -298,9 +298,13 @@ func applyModelHeaderOverrides(headers http.Header, modelName string) {
 		return
 	}
 	for key, value := range overrides {
-		headers.Set(key, value)
+		if len(deferSessionFallback) > 0 && deferSessionFallback[0] && codexSessionHeaderKey(key) && strings.TrimSpace(value) != "" {
+			setCodexSessionHeaderCasePreserved(headers, key, value)
+		} else {
+			headers.Set(key, value)
+		}
 	}
-	if strings.Contains(headers.Get("User-Agent"), "Mac OS") && codexSessionHeaderValue(headers) == "" {
+	if (len(deferSessionFallback) == 0 || !deferSessionFallback[0]) && strings.Contains(headers.Get("User-Agent"), "Mac OS") && codexSessionHeaderValue(headers) == "" {
 		headers.Set("Session_id", uuid.NewString())
 	}
 }
@@ -375,6 +379,90 @@ func applyCodexCloakingHeaders(headers http.Header, cfg *config.Config) {
 	}
 	headers.Set("User-Agent", codexUserAgent)
 	headers.Set("Originator", codexOriginator)
+}
+
+func codexIdentityEnvelopeEnabled(cfg *config.Config, auth *cliproxyauth.Auth) bool {
+	return cfg != nil && !cfg.Codex.DisableCodexCloaking && auth != nil && auth.AuthKind() == cliproxyauth.AuthKindAPIKey && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex")
+}
+
+func applyCodexIdentityHTTPSession(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, headers, source http.Header) {
+	if !codexIdentityEnvelopeEnabled(cfg, auth) {
+		return
+	}
+	if source == nil && ctx != nil {
+		if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
+			source = ginCtx.Request.Header
+		}
+	}
+	if sessionID := codexSessionHeaderValue(source); sessionID != "" {
+		setCodexSessionHeaderCasePreserved(headers, "Session-Id", sessionID)
+	}
+}
+
+func applyCodexIdentityAuthSession(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, headers, source http.Header) {
+	if !codexIdentityEnvelopeEnabled(cfg, auth) {
+		return
+	}
+	if source == nil && ctx != nil {
+		if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
+			source = ginCtx.Request.Header
+		}
+	}
+	overrides := http.Header{}
+	util.ApplyCustomHeadersFromAttrs(&http.Request{Header: overrides}, auth.Attributes, source)
+	if sessionID := codexSessionHeaderValue(overrides); sessionID != "" {
+		setCodexSessionHeaderCasePreserved(headers, "Session-Id", sessionID)
+	}
+}
+
+func completeCodexIdentityEnvelope(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, headers http.Header, body []byte, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, state *codexIdentityConfuseState, websocket bool) ([]byte, error) {
+	if !codexIdentityEnvelopeEnabled(cfg, auth) {
+		return body, nil
+	}
+	source := opts.Headers
+	if source == nil && ctx != nil {
+		if ginCtx, ok := ctx.Value("gin").(*gin.Context); ok && ginCtx != nil && ginCtx.Request != nil {
+			source = ginCtx.Request.Header
+		}
+	}
+	sessionID := codexSessionHeaderValue(headers)
+	if sessionID == "" {
+		sessionID = codexSessionHeaderValue(source)
+		if sessionID != "" && state != nil && state.enabled {
+			sessionID = codexIdentityConfuseUUID(state.authID, "prompt-cache", sessionID)
+		}
+	}
+	if sessionID == "" {
+		if websocket {
+			if executionID := executionSessionIDFromOptions(opts); executionID != "" {
+				sessionID = helps.ProviderSessionUUID("codex", map[string]any{cliproxyexecutor.ExecutionSessionMetadataKey: executionID})
+			}
+		}
+		if sessionID == "" {
+			sessionID = helps.CodexIdentitySession(ctx, source, body, opts.Metadata, req.Metadata)
+		}
+		if state != nil && state.enabled {
+			sessionID = codexIdentityConfuseUUID(state.authID, "prompt-cache", sessionID)
+		}
+	}
+	sessionKey := "Session-Id"
+	if websocket {
+		sessionKey = "session_id"
+	}
+	setCodexSessionHeaderCasePreserved(headers, sessionKey, sessionID)
+	for _, item := range []struct{ key, fallback string }{
+		{"Thread-Id", sessionID}, {"X-Codex-Window-Id", sessionID + ":0"}, {"X-Client-Request-Id", uuid.NewString()},
+	} {
+		if headerValueCaseInsensitive(headers, item.key) != "" {
+			continue
+		}
+		value := headerValueCaseInsensitive(source, item.key)
+		if value == "" || state != nil && state.enabled {
+			value = item.fallback
+		}
+		setHeaderCasePreserved(headers, item.key, value)
+	}
+	return helps.CompleteCodexIdentityMetadata(body, sessionID, headerValueCaseInsensitive(headers, "Thread-Id"), headerValueCaseInsensitive(headers, "X-Codex-Window-Id"))
 }
 
 func normalizeCodexInstructions(body []byte) []byte {

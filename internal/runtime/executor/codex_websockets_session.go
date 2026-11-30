@@ -56,6 +56,8 @@ type codexWebsocketSession struct {
 	connCloser                *websocketConnectionCloser
 	wsURL                     string
 	authID                    string
+	identityConn              *websocket.Conn
+	handshakeIdentity         [3]string
 	multiAgentV2OptimizedConn *websocket.Conn
 	lifecycleBindMu           sync.Mutex
 	lifecycle                 cliproxyexecutor.ExecutionLifecycle
@@ -352,6 +354,24 @@ func existingWebsocketSessionConn(sess *codexWebsocketSession, authID string, ws
 	return conn, closer
 }
 
+// validateIdentity preserves the connection boundary for incremental response turns.
+// Sessions established without an identity snapshot retain their existing behavior.
+func (s *codexWebsocketSession) validateIdentity(authID, wsURL string, headers http.Header) error {
+	if s == nil {
+		return nil
+	}
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if s.conn == nil || s.identityConn != s.conn || strings.TrimSpace(s.authID) != strings.TrimSpace(authID) || strings.TrimSpace(s.wsURL) != strings.TrimSpace(wsURL) {
+		return nil
+	}
+	identity := [3]string{codexSessionHeaderValue(headers), headerValueCaseInsensitive(headers, "Thread-Id"), headerValueCaseInsensitive(headers, "X-Codex-Window-Id")}
+	if identity != s.handshakeIdentity {
+		return cliproxyauth.NewRequestScopedError("codex identity envelope: websocket session/thread/window identity changed; restore the connection identity to continue, or start a new execution session with full input and without previous_response_id", http.StatusBadRequest)
+	}
+	return nil
+}
+
 func detachMismatchedWebsocketSessionConn(sess *codexWebsocketSession, authID string, wsURL string) (*websocket.Conn, *websocketConnectionCloser, string, string, cliproxyexecutor.ExecutionLifecycle) {
 	if sess == nil {
 		return nil, nil, "", "", nil
@@ -535,6 +555,12 @@ func (e *CodexWebsocketsExecutor) ensureUpstreamConn(ctx context.Context, auth *
 	sess.multiAgentV2OptimizedConn = nil
 	sess.wsURL = wsURL
 	sess.authID = authID
+	if codexIdentityEnvelopeEnabled(e.cfg, auth) {
+		sess.identityConn = conn
+		sess.handshakeIdentity = [3]string{codexSessionHeaderValue(headers), headerValueCaseInsensitive(headers, "Thread-Id"), headerValueCaseInsensitive(headers, "X-Codex-Window-Id")}
+	} else {
+		sess.identityConn = nil
+	}
 	sess.readerConn = conn
 	sess.connMu.Unlock()
 
